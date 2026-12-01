@@ -45,6 +45,28 @@ venv\Scripts\python.exe scripts\download_models.py
 
 两份模型合计约 336 MiB，下载到本地 `models/`。脚本会校验 MD5，并跳过已通过校验的文件。只检查已有模型时，在 Python 命令末尾加 `--check-only`。
 
+## 轻量模式
+
+轻量模式只用 Pillow 对图片居中裁切或等比补白，输出同样三种尺寸，保留子目录。适合主体位置已合适的图片。重复运行会覆盖对应的成图，可用 `--dry-run` 先看计划。
+
+~~~powershell
+python -m pip install -r requirements-lite.txt
+python batch_crop_3sizes.py --input input --output lite_output
+~~~
+
+可用 `--mode contain` 补白，`--only 2000x2000` 只生成方图。运行 `python _selftest_crop3sizes.py` 可执行内置自测。
+
+## 水印避让
+
+先完成标准模式安装。在每个商品目录内放三张带透明背景的 PNG，文件名分别含 **方图、三比四、长图**，画布大小与对应成图一致。水印和照片应在同一目录。
+
+~~~powershell
+.\venv\Scripts\python.exe scripts/make_watermark_examples.py "input\商品A"
+.\venv\Scripts\python.exe crop_batch.py --input input --output output --recursive --watermark
+~~~
+
+示例生成器会在指定目录写入三张透明测试水印。启用水印后，程序在保留原纵向构图的前提下调整横向位置，人物与水印可见区域至少间隔 10 px。空间不足、缺水印、重复水印或尺寸错误会写入裁剪日志。水印模式保留输入原图，并使用商品水印替代全局角标。
+
 ## 许可证
 
 项目源码采用 MIT 许可证，见 [LICENSE](LICENSE)。人物和服装分割模型由安装脚本从 [rembg 的上游发布页](https://github.com/danielgatis/rembg/releases/tag/v0.0.0) 下载。
