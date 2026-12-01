@@ -43,6 +43,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 PROJECT_DIR = Path(__file__).resolve().parent
+from watermarking import (
+    FolderWatermarks, apply_watermark, avoid_watermark, foreground_mask, is_watermark_path,
+)
+
 os.environ.setdefault("U2NET_HOME", str(PROJECT_DIR / "models"))
 
 import cv2
@@ -237,11 +241,14 @@ def keep_chinese(text: str) -> str:
     return text
 
 
-def iter_image_paths(input_dir: Path, recursive: bool) -> Iterable[Path]:
+def iter_image_paths(
+    input_dir: Path, recursive: bool, *, exclude_watermarks: bool = False,
+) -> Iterable[Path]:
     pattern = "**/*" if recursive else "*"
     for path in sorted(input_dir.glob(pattern)):
         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            yield path
+            if not exclude_watermarks or not is_watermark_path(path):
+                yield path
 
 
 def bbox_intersection_ratio(inner: BBox, outer: BBox) -> float:
@@ -1096,6 +1103,8 @@ def write_log(path: Path, rows: list[dict[str, str]]) -> None:
         "fallback_reason", "message", "person_bbox", "garment_bbox",
         "cloth_metrics", "plan_metrics", "scale", "crop_box", "output_path",
         "failed_original_action", "failed_original_path",
+        "watermark", "watermark_gap", "watermark_gap_actual", "watermark_person_shift",
+        "person_right_cut", "watermark_avoid_satisfied",
     ]
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -1109,6 +1118,8 @@ def make_row(**kwargs: Any) -> dict[str, str]:
         "fallback_reason", "message", "person_bbox", "garment_bbox",
         "cloth_metrics", "plan_metrics", "scale", "crop_box", "output_path",
         "failed_original_action", "failed_original_path",
+        "watermark", "watermark_gap", "watermark_gap_actual", "watermark_person_shift",
+        "person_right_cut", "watermark_avoid_satisfied",
     ]
     return {field: str(kwargs.get(field, "")) for field in fields}
 
@@ -1123,17 +1134,19 @@ def initialize_sessions() -> tuple[Any, Any]:
 
 def get_segmentation_infos(
     image: Image.Image, human_session: Any, cloth_session: Any,
-    config: dict[str, Any],
+    config: dict[str, Any], mask_state: dict[str, np.ndarray] | None = None,
 ) -> tuple[MaskInfo | None, dict[str, MaskInfo | None], str]:
     try:
         human_masks = human_session.predict(image.convert("RGB"))
         if not human_masks:
             return None, {}, "human model returned no mask"
-        person, _ = mask_to_info(
+        person, selected_mask = mask_to_info(
             human_masks[0], int(config["mask_threshold"]), keep_multiple=False,
         )
         if person is None:
             return None, {}, "human mask is empty"
+        if mask_state is not None:
+            mask_state["person_mask"] = selected_mask
     except Exception as exc:
         return None, {}, f"human segmentation failed: {exc}"
 
@@ -1158,7 +1171,7 @@ def process_image(
     image_path: Path, input_dir: Path, output_dir: Path,
     quality: int, preview: bool, dry_run: bool,
     overlay: Image.Image | None, human_session: Any, cloth_session: Any,
-    config: dict[str, Any],
+    config: dict[str, Any], watermark_cache: FolderWatermarks | None = None,
 ) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     mode, mode_source = detect_mode(image_path, input_dir)
@@ -1167,6 +1180,16 @@ def process_image(
             source=image_path, status="skipped",
             message="文件名或父文件夹未识别出 sy/kz/qs/full",
         )]
+
+    watermarks = {}
+    if watermark_cache is not None:
+        watermarks, error = watermark_cache.load(image_path.parent)
+        if error:
+            return [
+                make_row(source=image_path, mode=mode, mode_source=mode_source, target=target,
+                         status="failed", message=error, watermark_avoid_satisfied=False)
+                for target, _, _ in MASTER_TARGETS
+            ]
 
     icc_profile: bytes | None = None
     try:
@@ -1178,7 +1201,10 @@ def process_image(
                          status="failed", message=f"image open failed: {exc}")]
 
     # 真实内容下沿在 segmentation 之后（依赖 person）于下方计算。
-    person, cloth_infos, seg_error = get_segmentation_infos(image, human_session, cloth_session, config)
+    mask_state = {} if watermarks else None
+    person, cloth_infos, seg_error = get_segmentation_infos(
+        image, human_session, cloth_session, config, mask_state,
+    )
     if person is None:
         return [make_row(source=image_path, mode=mode, mode_source=mode_source,
                          status="failed", message=seg_error)]
@@ -1269,6 +1295,18 @@ def process_image(
     else:
         plans = [(plan, "") for plan in plans]
 
+    avoidance_foreground = None
+    if mask_state is not None and any(plan is not None for plan, _ in plans):
+        try:
+            avoidance_foreground = foreground_mask(image, mask_state["person_mask"])
+        except (ValueError, KeyError, cv2.error) as exc:
+            return [
+                make_row(source=image_path, mode=mode, mode_source=mode_source, target=target,
+                         status="failed", message=f"无法校验水印避让：{exc}",
+                         watermark_avoid_satisfied=False)
+                for target, _, _ in MASTER_TARGETS
+            ]
+
     master_results: dict[str, tuple[Image.Image, CropPlan, Path]] = {}
     for (target_name, target_w, target_h), (plan, plan_error) in zip(MASTER_TARGETS, plans):
         output_path = make_output_path(output_dir, input_dir, image_path, target_name, "主图", mode)
@@ -1283,6 +1321,18 @@ def process_image(
             ))
             continue
 
+        watermark = watermarks.get(target_name)
+        watermark_metrics = {}
+        if watermark is not None:
+            plan, watermark_metrics, error = avoid_watermark(plan, image.size, avoidance_foreground, watermark)
+            if plan is None:
+                rows.append(make_row(
+                    source=image_path, mode=mode, mode_source=mode_source, target=target_name,
+                    strategy=strategy, status="failed", message=error, output_path=output_path,
+                    **watermark_metrics,
+                ))
+                continue
+
         cropped = crop_with_plan(image, plan, config)
         sharpened = apply_unsharp_mask(
             cropped,
@@ -1291,7 +1341,10 @@ def process_image(
             int(config.get("sharpen_master_percent", 70)),
             int(config.get("sharpen_master_threshold", 3)),
         )
-        result = apply_corner_overlay(sharpened, overlay, config)
+        result = (
+            apply_watermark(sharpened, watermark) if watermark is not None
+            else apply_corner_overlay(sharpened, overlay, config)
+        )
         if not dry_run:
             save_image(result, output_path, quality, config, icc_profile)
         master_results[target_name] = (result, plan, output_path)
@@ -1302,6 +1355,7 @@ def process_image(
             person_bbox=person.bbox, garment_bbox=garment.bbox if garment else "",
             cloth_metrics=metrics_text(cloth_metrics), plan_metrics=metrics_text(plan.metrics),
             scale=f"{plan.scale:.8f}", crop_box=plan.crop_box, output_path=output_path,
+            **watermark_metrics,
         ))
 
         if preview and not dry_run:
@@ -1639,6 +1693,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--corner-overlay", choices=("ask", "with", "without"), default="without")
+    parser.add_argument("--watermark", action="store_true",
+                        help="叠加同目录三尺寸 PNG 水印，裁剪时避让主体")
     parser.add_argument("--self-test", action="store_true")
     return parser.parse_args()
 
@@ -1666,7 +1722,8 @@ def main() -> int:
     print(f"Models : {os.environ.get('U2NET_HOME')}")
     print(f"Input  : {input_dir}")
     failed_originals_dir = resolve_failed_originals_dir(input_dir, config)
-    move_failed_originals = bool(config.get("move_failed_originals", True))
+    watermark_cache = FolderWatermarks() if args.watermark else None
+    move_failed_originals = not args.watermark and bool(config.get("move_failed_originals", True))
 
     print(f"Output : {output_dir}")
     print(f"Failed originals: {failed_originals_dir} | enabled={move_failed_originals and not args.dry_run}")
@@ -1683,7 +1740,7 @@ def main() -> int:
         print(f"[error] input directory not found: {input_dir}")
         return 2
 
-    image_paths = list(iter_image_paths(input_dir, args.recursive))
+    image_paths = list(iter_image_paths(input_dir, args.recursive, exclude_watermarks=args.watermark))
     if not image_paths:
         print("[warn] no images found")
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1697,7 +1754,7 @@ def main() -> int:
         print("请先运行：01_install_all.bat，或 02_download_models.bat")
         return 3
 
-    overlay = load_corner_overlay(PROJECT_DIR, args.corner_overlay)
+    overlay = None if args.watermark else load_corner_overlay(PROJECT_DIR, args.corner_overlay)
     print(f"Corner overlay: {'enabled' if overlay is not None else 'disabled'}")
 
     all_rows: list[dict[str, str]] = []
@@ -1710,7 +1767,7 @@ def main() -> int:
             image_path=image_path, input_dir=input_dir, output_dir=output_dir,
             quality=quality, preview=generate_preview, dry_run=args.dry_run,
             overlay=overlay, human_session=human_session, cloth_session=cloth_session,
-            config=config,
+            config=config, watermark_cache=watermark_cache,
         )
 
         archive_action = ""
